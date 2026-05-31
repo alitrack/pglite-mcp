@@ -1,0 +1,52 @@
+{
+  "name": "pglite-mcp",
+  "version": "0.1.0",
+  "description": "One-command Postgres MCP Server backed by PGlite (WASM). Zero install, zero config — an embedded Postgres database with pgvector that speaks MCP.",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "pglite-mcp": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/cli.js",
+    "dev": "tsx src/cli.ts",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "pglite",
+    "postgres",
+    "mcp",
+    "model-context-protocol",
+    "wasm",
+    "pgvector",
+    "embedded-database",
+    "ai-agent",
+    "claude",
+    "llm"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alitrack/pglite-mcp"
+  },
+  "license": "MIT",
+  "author": "alitrack",
+  "dependencies": {
+    "@electric-sql/pglite": "^0.4.0",
+    "@electric-sql/pglite-socket": "^0.1.0",
+    "@zeddotdev/postgres-context-server": "^0.1.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.7.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
