@@ -31,7 +31,27 @@ npx pglite-mcp --db ./my-data --extensions vector,pgcrypto
 
 ## Supported Extensions
 
-`vector` (pgvector), `pgcrypto`, `fuzzystrmatch`, `uuid-ossp`, `hstore`, `pg_trgm`, `citext`, `unaccent`, `ltree`, `btree_gin`, `btree_gist`, `earthdistance`, `tablefunc`, `intarray`, `isn`, `cube`, `seg`, `bloom`, `postgis`
+| Extension | Description |
+|-----------|-------------|
+| `vector` | pgvector — vector similarity search (exact & ANN, L2/cosine/inner product) |
+| `age` | Apache AGE — graph database with OpenCypher support |
+| `postgis` | PostGIS — geospatial data types and functions |
+| `pgcrypto` | Cryptographic functions (hashing, encryption, UUID generation) |
+| `uuid-ossp` | UUID generation (v1, v3, v4, v5) |
+| `pg_trgm` | Trigram-based text similarity and fuzzy search |
+| `hstore` | Key-value store within a single PostgreSQL value |
+| `citext` | Case-insensitive text type |
+| `unaccent` | Remove accents from text for search |
+| `ltree` | Hierarchical tree-structured data type |
+| `fuzzystrmatch` | Fuzzy string matching (Levenshtein, Soundex, Metaphone) |
+| `tablefunc` | Table functions (crosstab, etc.) |
+| `btree_gin` / `btree_gist` | GIN/GiST index support for B-tree operators |
+| `earthdistance` | Great-circle distance calculations |
+| `intarray` | Integer array functions and operators |
+| `isn` | International Standard Numbers (ISBN, ISSN, UPC, EAN13) |
+| `cube` | Multi-dimensional cube data type |
+| `seg` | Line segment / floating point interval data type |
+| `bloom` | Bloom filter index access method |
 
 ## MCP Configuration
 
