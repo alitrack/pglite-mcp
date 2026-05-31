@@ -1,6 +1,6 @@
 {
   "name": "pglite-mcp",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "One-command Postgres MCP Server backed by PGlite (WASM). Zero install, zero config — an embedded Postgres database with pgvector that speaks MCP.",
   "type": "module",
   "main": "dist/index.js",
@@ -39,6 +39,7 @@
   "dependencies": {
     "@electric-sql/pglite": "^0.4.0",
     "@electric-sql/pglite-socket": "^0.1.0",
+    "@modelcontextprotocol/sdk": "^1.29.0",
     "@zeddotdev/postgres-context-server": "^0.1.4"
   },
   "devDependencies": {

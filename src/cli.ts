@@ -1,32 +1,21 @@
 #!/usr/bin/env node
 
 /**
- * pglite-mcp — One-command Postgres MCP Server backed by PGlite (WASM).
+ * pglite-mcp — Embedded Postgres MCP Server backed by PGlite (WASM).
  *
- * Starts an embedded PGlite database (with optional extensions like pgvector),
- * exposes it via Postgres wire protocol, then launches a Postgres MCP server
- * that AI agents can use for schema inspection and read-only queries.
- *
- * Usage:
- *   npx pglite-mcp
- *   npx pglite-mcp --db ./my-data --extensions vector
- *
- * MCP Config (claude_desktop_config.json / .cursor/mcp.json):
- *   {
- *     "pglite": {
- *       "command": "npx",
- *       "args": ["-y", "pglite-mcp", "--db", "./pglite-data", "--extensions", "vector"]
- *     }
- *   }
+ * Starts PGlite, loads extensions, then serves as an MCP server over stdio.
+ * In read-only mode (default), only SELECT queries are allowed.
+ * In write mode (--allow-writes), an 'execute' tool is added for DDL/DML.
  */
 
-import { spawn } from "node:child_process";
-import { createRequire } from "node:module";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
-const require = createRequire(import.meta.url);
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+  CallToolRequestSchema,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+  ReadResourceRequestSchema,
+} from "@modelcontextprotocol/sdk/types.js";
 
 // ---- Argument parsing ----
 
@@ -35,7 +24,7 @@ interface CliOptions {
   port: number;
   host: string;
   extensions: string[];
-  mcpModule: string;
+  allowWrites: boolean;
   help: boolean;
 }
 
@@ -45,7 +34,7 @@ function parseArgs(args: string[]): CliOptions {
     port: 5432,
     host: "127.0.0.1",
     extensions: [],
-    mcpModule: "@zeddotdev/postgres-context-server",
+    allowWrites: false,
     help: false,
   };
 
@@ -67,15 +56,14 @@ function parseArgs(args: string[]): CliOptions {
       case "-e":
         opts.extensions = args[++i].split(",").map((e) => e.trim()).filter(Boolean);
         break;
-      case "--mcp-module":
-        opts.mcpModule = args[++i];
+      case "--allow-writes":
+        opts.allowWrites = true;
         break;
       case "--help":
         opts.help = true;
         break;
     }
   }
-
   return opts;
 }
 
@@ -90,19 +78,22 @@ OPTIONS:
   --db, -d <path>       Database directory (default: "memory://")
   --port, -p <port>     PGlite wire-protocol port (default: 5432)
   --host <host>         Bind address (default: 127.0.0.1)
-  --extensions, -e <l>  Comma-separated extensions (default: none)
-                        Supported: vector, age, pgcrypto, fuzzystrmatch, postgis,
-                        uuid-ossp, hstore, pg_trgm, citext, unaccent, ltree,
-                        btree_gin, btree_gist, earthdistance, tablefunc,
-                        intarray, isn, cube, seg, bloom
-  --mcp-module <name>   Postgres MCP server npm package
-                        (default: @zeddotdev/postgres-context-server)
+  --extensions, -e <l>  Comma-separated extensions
+                        (vector, age, pgcrypto, postgis, uuid-ossp, etc.)
+  --allow-writes        Enable write operations (DDL/DML via execute tool)
   --help                Show this help
+
+MODES:
+  Read-only (default):
+    Tools: query, list_tables, describe_table
+    Resources: table schemas
+  Write mode (--allow-writes):
+    Adds: execute tool for DDL/DML (CREATE, INSERT, UPDATE, DELETE, DROP, etc.)
 
 EXAMPLES:
   npx pglite-mcp
   npx pglite-mcp --db ./my-data --extensions vector
-  npx pglite-mcp --db ./my-data --port 5444 --extensions vector,pgcrypto,uuid-ossp
+  npx pglite-mcp --db ./my-data --extensions vector --allow-writes
 
 MCP CONFIG (claude_desktop_config.json / .cursor/mcp.json):
   {
@@ -114,7 +105,7 @@ MCP CONFIG (claude_desktop_config.json / .cursor/mcp.json):
 `);
 }
 
-// ---- Extension name to PGlite import path ----
+// ---- Extension loading ----
 
 const KNOWN_EXTENSIONS: Record<string, string> = {
   age: "@electric-sql/pglite/contrib/age",
@@ -138,120 +129,93 @@ const KNOWN_EXTENSIONS: Record<string, string> = {
   cube: "@electric-sql/pglite/contrib/cube",
   seg: "@electric-sql/pglite/contrib/seg",
   bloom: "@electric-sql/pglite/contrib/bloom",
-  live: "@electric-sql/pglite/live",
 };
 
 async function loadExtensions(names: string[]): Promise<Record<string, any>> {
   const extensions: Record<string, any> = {};
-
   for (const name of names) {
     const importPath = KNOWN_EXTENSIONS[name];
     if (!importPath) {
       process.stderr.write(`[pglite-mcp] WARNING: Unknown extension "${name}", skipping\n`);
       continue;
     }
-
     try {
       const mod = await import(importPath);
-      // pglite exports extensions as named exports matching the extension name
       const ext = mod[name] || mod.default || Object.values(mod)[0];
       if (ext) {
         extensions[name] = ext;
         process.stderr.write(`[pglite-mcp] Loaded extension: ${name}\n`);
-      } else {
-        process.stderr.write(`[pglite-mcp] WARNING: Could not find export for "${name}" in ${importPath}\n`);
       }
     } catch (err: any) {
       process.stderr.write(`[pglite-mcp] WARNING: Failed to load "${name}": ${err.message}\n`);
     }
   }
-
   return extensions;
 }
 
-// ---- PGlite lifecycle ----
+// ---- SQL validation ----
 
-async function startPGlite(opts: CliOptions): Promise<any> {
-  const [{ PGlite }, { PGLiteSocketServer }] = await Promise.all([
-    import("@electric-sql/pglite"),
-    import("@electric-sql/pglite-socket"),
-  ]);
+function isReadOnly(sql: string): boolean {
+  const trimmed = sql.trim().toUpperCase();
+  // Only allow statements that start with SELECT, WITH (CTE), EXPLAIN, or SHOW
+  const readOnlyPrefixes = ["SELECT", "WITH", "EXPLAIN", "SHOW"];
+  const writeKeywords = /\b(INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|GRANT|REVOKE|COPY|VACUUM|REINDEX|REFRESH|SET\s|BEGIN|COMMIT|ROLLBACK|CALL|LOCK|MERGE)\b/i;
 
-  // Load requested extensions
-  const extensions = await loadExtensions(opts.extensions);
+  // Multi-statement: check for semicolons outside of strings
+  const stripped = sql.replace(/'[^']*'/g, "").replace(/"[^"]*"/g, "");
+  const statements = stripped.split(";").filter((s) => s.trim().length > 0);
 
-  // Create PGlite instance
-  const dbOpts: any = { dataDir: opts.db };
-  if (Object.keys(extensions).length > 0) {
-    dbOpts.extensions = extensions;
+  if (statements.length > 1) {
+    // Multiple statements — only safe if all are read-only
+    return statements.every((s) => isReadOnly(s.trim()));
   }
 
-  const db = new PGlite(dbOpts);
+  // Single statement
+  const prefix = readOnlyPrefixes.find((p) => trimmed.startsWith(p));
+  if (!prefix) return false;
 
-  // HACK: run a trivial query to ensure PGlite is fully initialised
-  // before handing it to the socket server
-  await db.query("SELECT 1");
+  // Even SELECT can contain dangerous stuff via CTE materialization tricks,
+  // but we allow SELECT/WITH for practical read-only use
+  // Block explicit write keywords even inside SELECT
+  if (writeKeywords.test(trimmed)) return false;
 
-  // Activate extensions that were loaded
-  for (const name of Object.keys(extensions)) {
-    try {
-      await db.exec(`CREATE EXTENSION IF NOT EXISTS "${name}"`);
-    } catch (err: any) {
-      process.stderr.write(`[pglite-mcp] WARNING: Could not CREATE EXTENSION "${name}": ${err.message}\n`);
-    }
-  }
+  return true;
+}
 
-  // Start the wire-protocol socket server
-  const socketServer = new PGLiteSocketServer({
-    db,
-    port: opts.port,
-    host: opts.host,
-  });
+// ---- Query helpers ----
 
-  await socketServer.start();
+function formatRows(rows: any[], fields: { name: string }[]): string {
+  if (rows.length === 0) return "Query returned 0 rows.";
 
-  // PGLiteSocketServer.start() doesn't report readiness — give it a tick
-  await new Promise((r) => setTimeout(r, 300));
-
-  // Verify connectivity
-  await db.query("SELECT 1");
-
-  const extInfo = Object.keys(extensions).length > 0
-    ? `, extensions: ${Object.keys(extensions).join(", ")}`
-    : "";
-
-  process.stderr.write(
-    `[pglite-mcp] PGlite ready on ${opts.host}:${opts.port} (db: ${opts.db}${extInfo})\n`
+  const fieldNames = fields.map((f) => f.name);
+  const colWidths = fieldNames.map((name) =>
+    Math.max(
+      name.length,
+      ...rows.map((row) => String(row[name] ?? "NULL").length)
+    )
   );
 
-  return { db, socketServer };
+  const pad = (s: string, w: number) => s.padEnd(w);
+
+  const header =
+    "| " + fieldNames.map((n, i) => pad(n, colWidths[i])).join(" | ") + " |";
+  const sep =
+    "|-" + colWidths.map((w) => "-".repeat(w)).join("-|-") + "-|";
+  const body = rows
+    .map(
+      (row) =>
+        "| " +
+        fieldNames
+          .map((n, i) => pad(String(row[n] ?? "NULL"), colWidths[i]))
+          .join(" | ") +
+        " |"
+    )
+    .join("\n");
+
+  return `${header}\n${sep}\n${body}\n\n(${rows.length} row${rows.length === 1 ? "" : "s"})`;
 }
 
-function startMcpServer(opts: CliOptions): ReturnType<typeof spawn> {
-  const databaseUrl = `postgresql://postgres@${opts.host}:${opts.port}/postgres`;
-
-  // Resolve the MCP module's entry point
-  let mcpPath: string;
-  try {
-    mcpPath = require.resolve(`${opts.mcpModule}/index.mjs`);
-  } catch {
-    mcpPath = require.resolve(opts.mcpModule);
-  }
-
-  process.stderr.write(`[pglite-mcp] Starting MCP server: ${opts.mcpModule}\n`);
-
-  const mcpProc = spawn(process.execPath, [mcpPath], {
-    stdio: "inherit", // MCP protocol over stdio
-    env: {
-      ...process.env,
-      DATABASE_URL: databaseUrl,
-    },
-  });
-
-  return mcpProc;
-}
-
-// ---- Main ----
+// ---- MCP Server implementation ----
 
 async function main(): Promise<void> {
   const opts = parseArgs(process.argv.slice(2));
@@ -261,42 +225,241 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
-  let socketServer: any = null;
+  // --- Start PGlite ---
+  const { PGlite } = await import("@electric-sql/pglite");
+  const extensions = await loadExtensions(opts.extensions);
 
-  const cleanup = async () => {
-    if (socketServer) {
-      try { await socketServer.stop(); } catch {}
+  const dbOpts: any = {};
+  if (opts.db !== "memory://") dbOpts.dataDir = opts.db;
+  if (Object.keys(extensions).length > 0) dbOpts.extensions = extensions;
+
+  const db = new PGlite(dbOpts);
+  await db.query("SELECT 1");
+
+  // Activate extensions
+  for (const name of Object.keys(extensions)) {
+    try {
+      await db.exec(`CREATE EXTENSION IF NOT EXISTS "${name}"`);
+    } catch (err: any) {
+      process.stderr.write(`[pglite-mcp] WARNING: CREATE EXTENSION "${name}" failed: ${err.message}\n`);
     }
-    process.exit(0);
-  };
-
-  process.on("SIGINT", cleanup);
-  process.on("SIGTERM", cleanup);
-  process.on("exit", () => {
-    if (socketServer) {
-      socketServer.stop().catch(() => {});
-    }
-  });
-
-  try {
-    const result = await startPGlite(opts);
-    socketServer = result.socketServer;
-  } catch (err: any) {
-    process.stderr.write(`[pglite-mcp] Failed to start PGlite: ${err.message}\n`);
-    process.exit(1);
   }
 
-  const mcpProc = startMcpServer(opts);
+  const extInfo = Object.keys(extensions).length > 0
+    ? `, extensions: ${Object.keys(extensions).join(", ")}`
+    : "";
+  const modeInfo = opts.allowWrites ? " (read-write)" : " (read-only)";
+  process.stderr.write(
+    `[pglite-mcp] PGlite ready (db: ${opts.db}${extInfo})${modeInfo}\n`
+  );
 
-  mcpProc.on("exit", (code) => {
-    process.stderr.write(`[pglite-mcp] MCP server exited (code=${code})\n`);
-    cleanup();
+  // --- MCP Server ---
+  const server = new Server(
+    { name: "pglite-mcp", version: "0.2.0" },
+    { capabilities: { tools: {}, resources: {} } }
+  );
+
+  // --- Tools ---
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const tools = [
+      {
+        name: "query",
+        description: "Execute a read-only SQL query against PGlite",
+        inputSchema: {
+          type: "object",
+          properties: {
+            sql: { type: "string", description: "SQL SELECT statement" },
+          },
+          required: ["sql"],
+        },
+      },
+      {
+        name: "list_tables",
+        description: "List all user tables in the public schema",
+        inputSchema: {
+          type: "object",
+          properties: {},
+        },
+      },
+      {
+        name: "describe_table",
+        description: "Show column information for a table",
+        inputSchema: {
+          type: "object",
+          properties: {
+            table: { type: "string", description: "Table name" },
+          },
+          required: ["table"],
+        },
+      },
+    ];
+
+    if (opts.allowWrites) {
+      tools.push({
+        name: "execute",
+        description: "Execute a SQL statement (DDL/DML). Available only in --allow-writes mode.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            sql: { type: "string", description: "SQL statement (CREATE, INSERT, UPDATE, DELETE, DROP, etc.)" },
+          },
+          required: ["sql"],
+        },
+      });
+    }
+
+    return { tools };
   });
 
-  mcpProc.on("error", (err) => {
-    process.stderr.write(`[pglite-mcp] MCP server error: ${err.message}\n`);
-    cleanup();
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const { name, arguments: args } = request.params;
+    const sql = (args as any)?.sql || "";
+    const table = (args as any)?.table || "";
+
+    try {
+      switch (name) {
+        case "query": {
+          if (!isReadOnly(sql)) {
+            return {
+              content: [{ type: "text", text: "Error: Only SELECT queries are allowed. Use --allow-writes mode and the 'execute' tool for DDL/DML." }],
+              isError: true,
+            };
+          }
+          const result = await db.query(sql);
+          const text = formatRows(result.rows, result.fields);
+          return { content: [{ type: "text", text }] };
+        }
+
+        case "execute": {
+          if (!opts.allowWrites) {
+            return {
+              content: [{ type: "text", text: "Error: Write mode not enabled. Start with --allow-writes to use the execute tool." }],
+              isError: true,
+            };
+          }
+          const results = await db.exec(sql);
+          const totalAffected = results.reduce((sum: number, r: any) => sum + (r.affectedRows ?? 0), 0);
+          return { content: [{ type: "text", text: `OK. Affected rows: ${totalAffected}` }] };
+        }
+
+        case "list_tables": {
+          const result = await db.query(
+            "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename"
+          );
+          const text = result.rows.length > 0
+            ? result.rows.map((r: any) => r.tablename).join("\n")
+            : "(no user tables)";
+          return { content: [{ type: "text", text }] };
+        }
+
+        case "describe_table": {
+          // Quote identifier to prevent injection
+          const safeName = table.replace(/[^a-zA-Z0-9_]/g, "");
+          if (safeName !== table) {
+            return {
+              content: [{ type: "text", text: `Error: Invalid table name "${table}"` }],
+              isError: true,
+            };
+          }
+          const result = await db.query(
+            `SELECT column_name, data_type, is_nullable, column_default
+             FROM information_schema.columns
+             WHERE table_name = '${safeName}'
+             ORDER BY ordinal_position`
+          );
+          if (result.rows.length === 0) {
+            return {
+              content: [{ type: "text", text: `Table "${table}" not found or has no columns.` }],
+            };
+          }
+          const text = formatRows(result.rows, result.fields);
+          return { content: [{ type: "text", text }] };
+        }
+
+        default: {
+          return {
+            content: [{ type: "text", text: `Unknown tool: ${name}` }],
+            isError: true,
+          };
+        }
+      }
+    } catch (err: any) {
+      return {
+        content: [{ type: "text", text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
   });
+
+  // --- Schema Resources ---
+  server.setRequestHandler(ListResourcesRequestSchema, async () => {
+    try {
+      const tables = await db.query(
+        "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename"
+      );
+
+      const resources = tables.rows.map((r: any) => ({
+        uri: `pglite://${r.tablename}/schema`,
+        mimeType: "application/json",
+        name: `"${r.tablename}" table schema`,
+        description: `Column information for the ${r.tablename} table`,
+      }));
+
+      // Also expose pg_available_extensions as a resource
+      resources.push({
+        uri: "pglite://pg_available_extensions/schema",
+        mimeType: "application/json",
+        name: "Available extensions",
+        description: "List of available PostgreSQL extensions",
+      });
+
+      return { resources };
+    } catch {
+      return { resources: [] };
+    }
+  });
+
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    const uri = request.params.uri;
+
+    try {
+      if (uri === "pglite://pg_available_extensions/schema") {
+        const r = await db.query("SELECT name, default_version, comment FROM pg_available_extensions ORDER BY name");
+        return {
+          contents: [{ uri, mimeType: "application/json", text: JSON.stringify(r.rows, null, 2) }],
+        };
+      }
+
+      const match = uri.match(/^pglite:\/\/(.+)\/schema$/);
+      if (match) {
+        const tableName = match[1].replace(/[^a-zA-Z0-9_]/g, "");
+        const r = await db.query(
+          `SELECT column_name, data_type, is_nullable, column_default
+           FROM information_schema.columns
+           WHERE table_name = '${tableName}'
+           ORDER BY ordinal_position`
+        );
+        return {
+          contents: [{ uri, mimeType: "application/json", text: JSON.stringify(r.rows, null, 2) }],
+        };
+      }
+    } catch {}
+
+    return { contents: [] };
+  });
+
+  // --- Cleanup ---
+  const cleanup = async () => {
+    server.close().catch(() => {});
+    process.exit(0);
+  };
+  process.on("SIGINT", cleanup);
+  process.on("SIGTERM", cleanup);
+
+  // --- Start ---
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  process.stderr.write("[pglite-mcp] MCP server listening on stdio\n");
 }
 
 main().catch((err) => {
