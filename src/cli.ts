@@ -91,7 +91,7 @@ OPTIONS:
   --port, -p <port>     PGlite wire-protocol port (default: 5432)
   --host <host>         Bind address (default: 127.0.0.1)
   --extensions, -e <l>  Comma-separated extensions (default: none)
-                        Supported: vector, pgcrypto, fuzzystrmatch, postgis,
+                        Supported: vector, age, pgcrypto, fuzzystrmatch, postgis,
                         uuid-ossp, hstore, pg_trgm, citext, unaccent, ltree,
                         btree_gin, btree_gist, earthdistance, tablefunc,
                         intarray, isn, cube, seg, bloom
@@ -117,6 +117,7 @@ MCP CONFIG (claude_desktop_config.json / .cursor/mcp.json):
 // ---- Extension name to PGlite import path ----
 
 const KNOWN_EXTENSIONS: Record<string, string> = {
+  age: "@electric-sql/pglite/contrib/age",
   vector: "@electric-sql/pglite/vector",
   pgvector: "@electric-sql/pglite/vector",
   postgis: "@electric-sql/pglite/contrib/postgis",
